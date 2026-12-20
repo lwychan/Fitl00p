@@ -8655,6 +8655,32 @@ async function upsertDiabetesMealItem(foodLogId, item) {
 // committed by the time this runs, so a dropped write here silently
 // loses just the dosing link, not the log itself — worth one retry
 // before actually surfacing the error/toast to the user.
+// Mirrors a food_log entry into the user's Nightscout as a Carb Correction,
+// so Nightscout's COB (what the Diabetes widgets read) includes what was
+// logged here. Needs the Nightscout URL in the diabetes settings; does
+// nothing if it isn't set, and never blocks or fails the food log itself.
+async function nightscoutCarbsSync(action, foodLogId, carbs, createdAt) {
+  if (!profile?.diabetes_ns_url || profile?.diabetes_enabled === false) return;
+  try {
+    const res = await fetch(`${FUNCTIONS_ORIGIN}/nightscout-carbs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...FUNCTIONS_ANON_HEADERS },
+      body: JSON.stringify({
+        action,
+        url: profile.diabetes_ns_url,
+        token: profile.diabetes_ns_token || undefined,
+        secret: profile.diabetes_ns_secret || undefined,
+        foodLogId,
+        carbs,
+        createdAt,
+      }),
+    });
+    if (!res.ok) console.error('nightscoutCarbsSync failed:', res.status);
+  } catch (err) {
+    console.error('nightscoutCarbsSync error:', err.message);
+  }
+}
+
 async function bridgeLfMealChange(logDate, mealSlot, isHypo, foodLogId, item) {
   const attempt = () => (!isHypo && mealSlot === 'snack')
     ? upsertDiabetesMealItem(foodLogId, item)
@@ -13988,6 +14014,8 @@ el.btnLfSave?.addEventListener('click', async () => {
       return;
     }
 
+    nightscoutCarbsSync('add', savedFoodLog?.id, Math.round(baseCarbs * quantity * 10) / 10, loggedAt.toISOString());
+
     // Bridge into the diabetes tab's own meal log too — Snacks get their
     // own per-item dose row, everything else upserts the whole SECTION
     // (day + meal slot, or Hypo Treatment), re-summed from every item
@@ -14377,6 +14405,7 @@ el.lfTodayList?.addEventListener('click', async e => {
       .eq('id', delBtn.dataset.id).single();
     const { error } = await db.from('food_log').delete().eq('id', delBtn.dataset.id);
     if (error) { showToast("Couldn't delete: " + error.message, true); return; }
+    nightscoutCarbsSync('delete', delBtn.dataset.id);
     if (doomedRow && profile?.diabetes_enabled !== false) {
       await bridgeLfMealChange(doomedRow.log_date, doomedRow.meal_slot, !!doomedRow.hypo_treatment, delBtn.dataset.id, null);
     }
